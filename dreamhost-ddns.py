@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 DEFAULT_IP_SERVICES = [
     "https://api.ipify.org",
@@ -46,6 +46,9 @@ DEFAULT_IP_SERVICES = [
 ]
 DEFAULT_API_URL = "https://api.dreamhost.com"
 PENDING_VERIFY_GIVE_UP_SECONDS = 24 * 3600
+# How long to leave DreamHost alone after a write it has accepted but not finished,
+# so that it is not submitted a second time while still queued.
+PENDING_TASK_RECHECK_SECONDS = 600
 
 _secrets = []
 
@@ -66,6 +69,10 @@ class ApiError(Exception):
         super().__init__(message)
         self.rate_limited = rate_limited
         self.status = status
+
+
+class TaskPending(ApiError):
+    """A write was accepted but DreamHost has not finished it: not a failure."""
 
 
 # --------------------------------------------------------------------------
@@ -120,7 +127,7 @@ def api_error(status, body):
 
 
 class DreamHostApi:
-    def __init__(self, base_url, key, timeout=20, task_timeout=45, poll_seconds=2.0):
+    def __init__(self, base_url, key, timeout=20, task_timeout=120, poll_seconds=2.0):
         self.base_url = base_url.rstrip("/")
         self.key = key
         self.timeout = timeout
@@ -208,7 +215,7 @@ class DreamHostApi:
             if status in ("failure", "died", "killed", "canceled"):
                 raise ApiError(f"task {task_id} ended as {status}")
             if time.monotonic() >= deadline:
-                raise ApiError(f"task {task_id} still {status} after {self.task_timeout}s")
+                raise TaskPending(f"task {task_id} still {status} after {self.task_timeout}s")
             time.sleep(self.poll_seconds)
             task = self.call("GET", f"/v1/tasks/{urllib.parse.quote(str(task_id))}")
 
@@ -226,9 +233,14 @@ class DreamHostApi:
 # reconcile
 # --------------------------------------------------------------------------
 def reconcile(api, names, ip, replace_cname, dry_run):
-    """Bring every name to exactly one A record: ip. Returns (ok, changed, rate_limited)."""
+    """Bring every name to exactly one A record: ip.
+
+    Returns (ok, changed, rate_limited, pending). pending means DreamHost has
+    not finished a write yet; the rest of that name waits for a later run, so
+    nothing is removed before its replacement is confirmed.
+    """
     existing = api.list_records(names)
-    ok, changed, rate_limited = True, [], False
+    ok, changed, rate_limited, pending = True, [], False, False
     for name in names:
         rows = [r for r in existing if str(r.get("record", "")).lower() == name.lower()]
         a_records = [r for r in rows if r.get("type") == "A"]
@@ -238,7 +250,7 @@ def reconcile(api, names, ip, replace_cname, dry_run):
                          f"enable replace_cname -- leaving it alone")
             ok = False
             continue
-        removed_cnames, added = [], False
+        removed_cnames, added, adding = [], False, False
         try:
             for record in cnames:
                 if dry_run:
@@ -251,8 +263,9 @@ def reconcile(api, names, ip, replace_cname, dry_run):
                 if dry_run:
                     log("INFO", f"[dry-run] would add A {name} -> {ip}")
                 else:
+                    adding = True
                     api.add(name, "A", ip)
-                    added = True
+                    adding, added = False, True
                     changed.append(name)
                     log("INFO", f"added A {name} -> {ip}")
             for record in a_records:
@@ -267,6 +280,11 @@ def reconcile(api, names, ip, replace_cname, dry_run):
                     api.remove(name, "A", record["value"])
                     changed.append(name)
                     log("INFO", f"removed stale A {name} -> {record['value']}")
+        except TaskPending as error:
+            pending = True
+            if adding:
+                changed.append(name)  # accepted: watch the nameservers for it
+            log("INFO", f"{name}: {error}; checking again later")
         except ApiError as error:
             ok = False
             rate_limited = rate_limited or error.rate_limited
@@ -276,11 +294,13 @@ def reconcile(api, names, ip, replace_cname, dry_run):
                     try:
                         api.add(name, "CNAME", record["value"])
                         log("WARN", f"restored CNAME {name} -> {record['value']} after the failure")
+                    except TaskPending as restore_pending:
+                        log("WARN", f"restoring CNAME {name} -> {record['value']}: {restore_pending}")
                     except ApiError as restore_error:
                         log("ERROR", f"COULD NOT RESTORE CNAME {name} -> {record['value']}: {restore_error}")
             if rate_limited:
                 break
-    return ok, sorted(set(changed)), rate_limited
+    return ok, sorted(set(changed)), rate_limited, pending
 
 
 # --------------------------------------------------------------------------
@@ -452,7 +472,7 @@ def run_locked(args, key, state_path):
     verify_pending(state, args)
 
     if now < state.get("backoff_until", 0):
-        log("INFO", f"backing off for another {int(state['backoff_until'] - now)}s after earlier errors")
+        log("INFO", f"backing off for another {int(state['backoff_until'] - now)}s")
         save_state(state_path, state)
         return 0
 
@@ -473,12 +493,14 @@ def run_locked(args, key, state_path):
                 f"reconciling {', '.join(args.record)} [{mode}]")
     api = DreamHostApi(args.api_url, key)
     try:
-        ok, changed, rate_limited = reconcile(api, args.record, ip, args.replace_cname, args.dry_run)
+        ok, changed, rate_limited, pending = reconcile(api, args.record, ip, args.replace_cname, args.dry_run)
     except ApiError as error:
-        ok, changed, rate_limited = False, [], error.rate_limited
+        ok, changed, rate_limited, pending = False, [], error.rate_limited, False
         log("ERROR", str(error))
 
-    if ok:
+    if ok and pending:
+        state.update(dirty=True, failures=0, backoff_until=now + PENDING_TASK_RECHECK_SECONDS)
+    elif ok:
         state.update(ip=ip, mode=mode, last_reconcile=now, dirty=False, failures=0, records=list(args.record))
         state.pop("backoff_until", None)
     else:

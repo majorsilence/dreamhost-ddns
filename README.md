@@ -144,6 +144,10 @@ Everything can be set as a command-line option or an environment variable
 
 ## How it works
 
+DreamHost applies writes as background tasks. Each is waited on for two minutes; one still
+unfinished then is not an error: the name is looked at again ten minutes later, and no stale
+record is removed until its replacement exists.
+
 Every minute (the timer interval) it asks the IP services for the public address. Only if the
 address changed, the mode changed, work was left undone, or the reconcile is due does it call
 DreamHost: list the zone's records, then for each managed name add the new A record, then remove

@@ -489,6 +489,40 @@ class DdnsTest(unittest.TestCase):
         self.assertIn("ended as failure", text)
         self.assertNotIn("remove", [c[0] for c in self.dh.calls])
 
+    def slow_tasks(self):
+        """Writes are accepted but their tasks never finish within the wait."""
+        self.dh.task_status = "scheduled"
+        clock = iter(range(0, 10**9, 60))
+        patch = mock.patch.object(ddns.time, "monotonic", lambda: next(clock))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_unfinished_add_is_not_a_failure_and_removes_nothing_yet(self):
+        self.record(NAME, "A", IP2)
+        self.slow_tasks()
+        code, text = self.run_ddns("--verify-ns", "127.0.0.1", "--dns-port", str(self.dns.port))
+        self.assertEqual(code, 0)
+        self.assertNotIn("ERROR", text)
+        self.assertIn("still scheduled", text)
+        self.assertIn(f"waiting: {NAME}", text)
+        self.assertNotIn("remove", [c[0] for c in self.dh.calls])
+        self.dh.calls.clear()
+        self.clock += 300
+        self.run_ddns()
+        self.assertEqual(self.dh.calls, [], "must not resubmit while DreamHost is still working")
+        self.clock += 600
+        self.dh.task_status = "success"
+        self.assertEqual(self.run_ddns()[0], 0)
+        self.assertEqual(self.values(NAME), [IP1])
+
+    def test_unfinished_cname_removal_is_not_restored_over(self):
+        self.record(NAME, "CNAME", "target.example.net.")
+        self.slow_tasks()
+        code, text = self.run_ddns("--replace-cname")
+        self.assertEqual(code, 0)
+        self.assertEqual([c[0] for c in self.mutating_calls()], ["remove"])
+        self.assertNotIn("restored", text)
+
     def test_apex_and_unknown_zone(self):
         self.assertEqual(self.run_ddns(names=(ZONE,))[0], 0)
         self.assertEqual(self.values(ZONE), [IP1])
