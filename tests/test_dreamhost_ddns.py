@@ -23,51 +23,85 @@ spec.loader.exec_module(ddns)
 
 KEY = "SECRETKEY-do-not-log"
 IP1, IP2 = "93.184.216.34", "93.184.216.35"
+ZONE = "example.com"
 NAME = "home.example.com"
 OTHER = "office.example.com"
 
 
 class MockDreamHost(http.server.BaseHTTPRequestHandler):
+    """The v1 API for the zone example.com. `fail` maps an operation to a mode."""
+
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        srv = self.server
-        query = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
-        if query.get("key") != KEY:
-            return self._reply({"result": "error", "data": "invalid_api_key"})
-        cmd = query["cmd"]
-        srv.calls.append((cmd, query.get("record"), query.get("type"), query.get("value")))
-        if cmd in srv.fail:
-            mode = srv.fail[cmd]
-            if mode == "http500":
-                self.send_response(500)
-                self.end_headers()
-                return
-            return self._reply({"result": "error", "data": mode})
-        if cmd == "dns-list_records":
-            return self._reply({"result": "success", "data": [dict(r) for r in srv.records]})
-        key = (query["record"], query["type"], query["value"])
-        if cmd == "dns-add_record":
-            same_name = [r for r in srv.records if r["record"] == query["record"]]
-            if query["type"] == "A" and any(r["type"] == "CNAME" for r in same_name):
-                return self._reply({"result": "error", "data": "record_conflicts_with_cname"})
-            srv.records.append({"record": key[0], "type": key[1], "value": key[2], "editable": "1"})
-            return self._reply({"result": "success", "data": "record_added"})
-        if cmd == "dns-remove_record":
-            for r in srv.records:
-                if (r["record"], r["type"], r["value"]) == key:
-                    srv.records.remove(r)
-                    return self._reply({"result": "success", "data": "record_removed"})
-            return self._reply({"result": "error", "data": "no_such_record"})
-        return self._reply({"result": "error", "data": "unknown_cmd"})
+        self._handle("GET")
 
-    def _reply(self, obj):
-        body = obj if isinstance(obj, str) else json.dumps(obj)
-        self.send_response(200)
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def _handle(self, method):
+        srv = self.server
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        if self.headers.get("Authorization") != f"Bearer {KEY}":
+            return self._reply(401, {"code": "unauthorized", "message": "bad key"})
+        parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
+        if parts[:2] == ["v1", "tasks"]:
+            return self._reply(200, {"taskId": parts[2], "status": srv.task_status})
+        zone = parts[2]
+        op, item = "list", None
+        if method == "POST":
+            op, item = "add", body["records"][0]
+            item["value"] = item["fields"].get("ip", item["fields"].get("content"))
+        elif method == "DELETE":
+            op, item = "remove", body["record"]
+        fqdn = None
+        if item:
+            fqdn = ZONE if item["name"] == "@" else f"{item['name']}.{zone}"
+        srv.calls.append((op, fqdn, item and item["type"], item and item["value"]))
+        mode = srv.fail.get(op)
+        if mode == "http500":
+            return self._reply(500, "<!DOCTYPE html>\n<html>\n<p>long page</p>\n</html>")
+        if mode == "ratelimit":
+            return self._reply(429, {"code": "rate_limit_exceeded", "message": "slow"}, {"Retry-After": "3600"})
+        if mode == "html":
+            return self._reply(200, "<!DOCTYPE html>\n<html>\n<title>The DreamHost API!</title>\n</html>")
+        if mode == "task":
+            return self._reply(202, {"taskId": "9", "status": "failure"})
+        if mode:
+            return self._reply(400, {"code": mode, "message": mode})
+        if zone != ZONE:
+            return self._reply(404, {"code": "domain_not_found", "message": "no such domain"})
+        if op == "list":
+            data = []
+            for r in srv.records:
+                name = "@" if r["record"] == zone else r["record"][: -len(zone) - 1]
+                data.append({"name": name, "domain": r["record"], "type": r["type"], "value": r["value"],
+                             "isProtected": r["editable"] == "0", "managedBy": None})
+            return self._reply(200, {"data": data})
+        if op == "add":
+            if item["type"] == "A" and any(r["record"] == fqdn and r["type"] == "CNAME" for r in srv.records):
+                return self._reply(400, {"code": "record_conflicts_with_cname", "message": "cname"})
+            srv.records.append({"record": fqdn, "type": item["type"], "value": item["value"], "editable": "1"})
+        else:
+            match = [r for r in srv.records if (r["record"], r["type"], r["value"]) == (fqdn, item["type"], item["value"])]
+            if not match:
+                return self._reply(404, {"code": "dns_record_not_found", "message": "no such record"})
+            srv.records.remove(match[0])
+        return self._reply(202, {"taskId": "1", "status": "scheduled"})
+
+    def _reply(self, status, obj, headers=None):
+        body = (obj if isinstance(obj, str) else json.dumps(obj)).encode()
+        self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body.encode())
+        self.wfile.write(body)
 
 
 class MockIpService(http.server.BaseHTTPRequestHandler):
@@ -129,6 +163,7 @@ class DdnsTest(unittest.TestCase):
     def setUp(self):
         self.dh = serve(MockDreamHost)
         self.dh.records, self.dh.calls, self.dh.fail = [], [], {}
+        self.dh.task_status = "success"
         self.ips = [serve(MockIpService) for _ in range(3)]
         self.set_ip(IP1)
         self.dns = MockDns()
@@ -141,6 +176,9 @@ class DdnsTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"DREAMHOST_API_KEY": KEY})
         env.start()
         self.addCleanup(env.stop)
+        no_wait = mock.patch.object(ddns.time, "sleep", lambda seconds: None)  # task polling
+        no_wait.start()
+        self.addCleanup(no_wait.stop)
         ddns._secrets.clear()
         self.addCleanup(lambda: [(s.shutdown(), s.server_close()) for s in [self.dh, *self.ips]])
         self.addCleanup(self.dns.sock.close)
@@ -157,7 +195,7 @@ class DdnsTest(unittest.TestCase):
         return sorted(r["value"] for r in self.dh.records if r["record"] == name and r["type"] == rtype)
 
     def run_ddns(self, *extra, names=(NAME,)):
-        argv = ["--state-dir", self.state_dir, "--api-url", f"http://127.0.0.1:{self.dh.server_port}/"]
+        argv = ["--state-dir", self.state_dir, "--api-url", f"http://127.0.0.1:{self.dh.server_port}"]
         for server in self.ips:
             argv += ["--ip-service", f"http://127.0.0.1:{server.server_port}/"]
         for name in names:
@@ -170,7 +208,7 @@ class DdnsTest(unittest.TestCase):
         return code, text
 
     def mutating_calls(self):
-        return [c for c in self.dh.calls if c[0] != "dns-list_records"]
+        return [c for c in self.dh.calls if c[0] != "list"]
 
     # ---------------------------------------------------------------- basics
     def test_first_run_adds_the_a_record(self):
@@ -196,27 +234,27 @@ class DdnsTest(unittest.TestCase):
         self.assertEqual(self.run_ddns()[0], 0)
         self.assertEqual(self.values(NAME), [IP2])
         order = [c[0] for c in self.mutating_calls()]
-        self.assertEqual(order, ["dns-add_record", "dns-remove_record"], "add must come before remove")
+        self.assertEqual(order, ["add", "remove"], "add must come before remove")
 
     def test_add_failure_leaves_the_old_record_in_place(self):
         self.record(NAME, "A", IP1)
         self.run_ddns()
         self.set_ip(IP2)
-        self.dh.fail["dns-add_record"] = "boom"
+        self.dh.fail["add"] = "boom"
         self.clock += 60
         code, _ = self.run_ddns()
         self.assertEqual(code, 1)
         self.assertEqual(self.values(NAME), [IP1], "a failed add must not cost us the existing record")
-        self.assertNotIn("dns-remove_record", [c[0] for c in self.dh.calls])
+        self.assertNotIn("remove", [c[0] for c in self.dh.calls])
 
     def test_failed_run_is_retried_after_backoff_not_before(self):
         self.record(NAME, "A", IP1)
         self.run_ddns()
         self.set_ip(IP2)
-        self.dh.fail["dns-add_record"] = "boom"
+        self.dh.fail["add"] = "boom"
         self.clock += 60
         self.run_ddns()
-        del self.dh.fail["dns-add_record"]
+        del self.dh.fail["add"]
         self.dh.calls.clear()
         self.clock += 30
         self.run_ddns()
@@ -226,7 +264,7 @@ class DdnsTest(unittest.TestCase):
         self.assertEqual(self.values(NAME), [IP2])
 
     def test_rate_limit_backs_off_for_an_hour(self):
-        self.dh.fail["dns-list_records"] = "slow_down_bucko (hourly limit)"
+        self.dh.fail["list"] = "ratelimit"
         code, _ = self.run_ddns()
         self.assertEqual(code, 1)
         self.dh.fail.clear()
@@ -289,17 +327,16 @@ class DdnsTest(unittest.TestCase):
 
     def test_cname_is_restored_if_adding_the_a_record_fails(self):
         self.record(NAME, "CNAME", "target.example.net.")
-        self.dh.fail["dns-add_record"] = "boom"
-        original_add = MockDreamHost.do_GET
+        self.dh.fail["add"] = "boom"
+        original = MockDreamHost._handle
 
         # fail only the A add; let the CNAME restore through
-        def selective(handler):
-            query = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query).items()}
-            if query.get("cmd") == "dns-add_record" and query.get("type") == "CNAME":
-                self.dh.fail.pop("dns-add_record", None)
-            return original_add(handler)
+        def selective(handler, method):
+            if method == "POST" and sum(c[0] == "add" for c in self.dh.calls) == 1:
+                self.dh.fail.pop("add", None)
+            return original(handler, method)
 
-        with mock.patch.object(MockDreamHost, "do_GET", selective):
+        with mock.patch.object(MockDreamHost, "_handle", selective):
             code, text = self.run_ddns("--replace-cname")
         self.assertEqual(code, 1)
         self.assertEqual(self.values(NAME, "CNAME"), ["target.example.net."], "the name must not be left empty")
@@ -349,7 +386,7 @@ class DdnsTest(unittest.TestCase):
             self.assertEqual(self.dh.calls, [], bad)
 
     def test_http_error_from_dreamhost_is_reported_without_leaking_the_key(self):
-        self.dh.fail["dns-list_records"] = "http500"
+        self.dh.fail["list"] = "http500"
         code, text = self.run_ddns()
         self.assertEqual(code, 1)
         self.assertIn("HTTP 500", text)
@@ -370,17 +407,17 @@ class DdnsTest(unittest.TestCase):
         argv = ("--verify-ns", "127.0.0.1", "--dns-port", str(self.dns.port))
         _, text = self.run_ddns(*argv)
         self.assertIn("waiting:", text)
-        self.assertEqual(self.dh.calls.count(("dns-list_records", None, None, None)), 1)
+        self.assertEqual(self.dh.calls.count(("list", None, None, None)), 1)
         self.clock += 120
         self.dns.table[NAME] = (IP1, 60)
         _, text = self.run_ddns(*argv)
         self.assertIn(f"VERIFIED {NAME} -> {IP1}", text)
         self.assertIn("120s after the change", text)
-        self.assertEqual(self.dh.calls.count(("dns-list_records", None, None, None)), 1, "verifying needs no API calls")
+        self.assertEqual(self.dh.calls.count(("list", None, None, None)), 1, "verifying needs no API calls")
 
     # ---------------------------------------------------------------- environment
     def env_argv(self, *extra):
-        argv = ["--state-dir", self.state_dir, "--api-url", f"http://127.0.0.1:{self.dh.server_port}/"]
+        argv = ["--state-dir", self.state_dir, "--api-url", f"http://127.0.0.1:{self.dh.server_port}"]
         for server in self.ips:
             argv += ["--ip-service", f"http://127.0.0.1:{server.server_port}/"]
         return argv + list(extra)
@@ -434,27 +471,37 @@ class DdnsTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn(ddns.__version__, out.getvalue())
 
-    # ---------------------------------------------------------------- parsing
-    def test_tab_format_responses_are_understood(self):
-        tab = "success\naccount_id\tzone\trecord\ttype\tvalue\tcomment\teditable\n1\texample.com\thome.example.com\tA\t1.2.3.4\t\t1\n"
-        rows = ddns.parse_response(tab)
-        self.assertEqual(rows[0]["record"], "home.example.com")
-        self.assertEqual(rows[0]["value"], "1.2.3.4")
-        self.assertEqual(ddns.parse_response("success"), [])
-        with self.assertRaises(ddns.ApiError) as ctx:
-            ddns.parse_response("error\tslow_down_bucko (limit)")
-        self.assertTrue(ctx.exception.rate_limited)
+    # ---------------------------------------------------------------- api
+    def test_html_answer_is_reported_in_one_line(self):
+        for mode in ("html", "http500"):
+            self.dh.fail["list"] = mode
+            code, text = self.run_ddns()
+            self.assertEqual(code, 1)
+            self.assertNotIn("DOCTYPE", text)
+            self.assertEqual(text.count("ERROR"), 1)
+            self.clock += 4000
 
-    def test_json_error_responses_raise_with_the_reason(self):
-        # shape captured from the live API with a deliberately invalid key
-        live = '{"result":"error","data":"invalid_api_key","reason":"The API key you provided does not exist."}'
-        with self.assertRaises(ddns.ApiError) as ctx:
-            ddns.parse_response(live)
-        self.assertIn("invalid_api_key", str(ctx.exception))
-        self.assertIn("does not exist", str(ctx.exception))
-        with self.assertRaises(ddns.ApiError) as ctx:
-            ddns.parse_response("error\ninvalid_api_key\tThe API key you provided does not exist.\n")
-        self.assertIn("invalid_api_key", str(ctx.exception))
+    def test_failed_write_task_is_a_failure_and_keeps_the_old_record(self):
+        self.record(NAME, "A", IP2)
+        self.dh.fail["add"] = "task"
+        code, text = self.run_ddns()
+        self.assertEqual(code, 1)
+        self.assertIn("ended as failure", text)
+        self.assertNotIn("remove", [c[0] for c in self.dh.calls])
+
+    def test_apex_and_unknown_zone(self):
+        self.assertEqual(self.run_ddns(names=(ZONE,))[0], 0)
+        self.assertEqual(self.values(ZONE), [IP1])
+        self.clock += 60
+        code, text = self.run_ddns(names=("home.elsewhere.net",))
+        self.assertEqual(code, 1)
+        self.assertIn("no DNS zone", text)
+
+    def test_rejected_key_is_reported(self):
+        with mock.patch.dict(os.environ, {"DREAMHOST_API_KEY": "an-old-key"}):
+            code, text = self.run_ddns()
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 401", text)
 
 
 if __name__ == "__main__":

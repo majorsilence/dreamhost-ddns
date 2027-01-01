@@ -6,7 +6,7 @@ A single standard-library Python file plus a hardened systemd service and timer.
 dependencies, no daemon.
 
 DreamHost has no dynamic-DNS feature of its own, but it does have a
-[DNS API](https://help.dreamhost.com/hc/en-us/articles/217555707-DNS-API-commands);
+[DNS API](https://developers.dreamhost.com/spec/external);
 this drives it carefully.
 
 ## Why not just CNAME to a DDNS provider?
@@ -24,13 +24,13 @@ A record from your own DreamHost zone takes the provider's nameservers out of th
   same globally-routable IPv4 address. Private, CGNAT and malformed answers are never
   published, and nothing changes if the services disagree.
 - **DreamHost's API is called only when something changed**: the IP, dry-run vs live mode,
-  a previous run left work undone, or the periodic reconcile is due. The API has hourly and
-  daily rate limits, so ordinary minutes make no API call at all. Errors back off; a rate
+  a previous run left work undone, or the periodic reconcile is due. The API is rate
+  limited, so ordinary minutes make no API call at all. Errors back off; a rate
   limit backs off for an hour.
 - **A new record is added before stale ones are removed**, so a name is never left empty. If
   the add fails, the existing record is left alone.
 - **It only touches the names you list, and only their A records.** Other record types at the
-  same name (TXT, MX…), other names, and records DreamHost marks non-editable are never
+  same name (TXT, MX…), other names, and records DreamHost marks protected are never
   modified. An existing CNAME at a listed name is left alone and reported, unless you
   opt in to replacing it; if adding the A record then fails, the CNAME is put back.
 - **Dry run** logs exactly what it would do and changes nothing.
@@ -40,16 +40,20 @@ A record from your own DreamHost zone takes the provider's nameservers out of th
 
 ## Status
 
-Tested against mock DreamHost, IP-lookup and DNS servers (`tests/`, run in CI) and against a
-live DreamHost account: listing records, adding an A record, replacing a CNAME with an A record
-(three names in one run) and the propagation check all behave as documented. Removing a stale
-A record after the IP changes is covered by the mock tests but has not yet been exercised
-against a live account. Start in dry-run mode and read the plan first. Reports of what you see
-are welcome.
+Version 2 talks to DreamHost's `/v1` API. It is tested against mock DreamHost, IP-lookup and
+DNS servers (`tests/`, run in CI); it has **not yet been exercised against a live account**.
+Start in dry-run mode and read the plan first. Reports of what you see are welcome.
+
+## Upgrading from 1.x
+
+DreamHost retired the API that 1.x uses: it now answers with an HTML page and old keys are
+not accepted. Create a new key (step 1 of [Install](#install)), put it in
+`DREAMHOST_API_KEY`, and install 2.x. Nothing else in the configuration changes.
 
 ### Propagation timing
 
-DreamHost's own help pages say API changes take "several hours to propagate". In two live tests
+The timings below were measured with 1.x on the previous API.
+DreamHost's own help pages said API changes take "several hours to propagate". In two live tests
 (a single new A record, then three CNAMEs replaced by A records at once; TTL 60 seconds) the
 change began to appear on some of DreamHost's three authoritative nameservers within a few
 minutes, then **flapped between the old and new answers** for several more, and all three
@@ -70,9 +74,9 @@ record (or `NXDOMAIN` for a new name), and a validator that hits one of them wil
 
 ## Install
 
-1. **Create an API key** in the DreamHost panel's API page
-   (<https://panel.dreamhost.com/?tree=home.api>), limited to the functions
-   `dns-list_records`, `dns-add_record` and `dns-remove_record`.
+1. **Create an API key** on the DreamHost panel's API Keys page
+   (<https://panel.dreamhost.com/?tree=api.dashboard>) with **DNS: Full Access** and nothing
+   else. Keys for DreamHost's previous API do not work (see [Upgrading from 1.x](#upgrading-from-1x)).
 
 2. **Install** from a checkout or an extracted release (same layout):
 

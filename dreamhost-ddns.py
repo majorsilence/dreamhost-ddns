@@ -8,9 +8,8 @@ Design, in order of what protects the DNS you already have:
   - The public IP is only trusted when at least two independent services
     agree on the same globally-routable IPv4 address.
   - DreamHost's API is called only when the IP changed, the mode changed, a
-    previous run left work undone, or the periodic reconcile is due -- it has
-    per-hour/per-day rate limits ("slow_down_bucko"), and normal minutes make
-    no API call at all.
+    previous run left work undone, or the periodic reconcile is due -- the API
+    is rate limited, and normal minutes make no API call at all.
   - A new record is added BEFORE stale ones are removed, so a name never
     ends up with none. A CNAME is only replaced when explicitly allowed, and
     is put back if adding the A record then fails.
@@ -38,14 +37,14 @@ import urllib.parse
 import urllib.request
 import uuid
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 DEFAULT_IP_SERVICES = [
     "https://api.ipify.org",
     "https://checkip.amazonaws.com",
     "https://icanhazip.com",
 ]
-DEFAULT_API_URL = "https://api.dreamhost.com/"
+DEFAULT_API_URL = "https://api.dreamhost.com"
 PENDING_VERIFY_GIVE_UP_SECONDS = 24 * 3600
 
 _secrets = []
@@ -63,9 +62,10 @@ def log(level, message):
 
 
 class ApiError(Exception):
-    def __init__(self, message, rate_limited=False):
+    def __init__(self, message, rate_limited=False, status=None):
         super().__init__(message)
         self.rate_limited = rate_limited
+        self.status = status
 
 
 # --------------------------------------------------------------------------
@@ -101,69 +101,125 @@ def detect_public_ip(services, timeout=5):
 
 
 # --------------------------------------------------------------------------
-# DreamHost API
+# DreamHost API (v1: https://developers.dreamhost.com/spec/external)
 # --------------------------------------------------------------------------
-def parse_response(text):
-    """Return the `data` of a successful response; raise ApiError otherwise.
+def _one_line(text):
+    return " ".join(str(text).split())[:200]
 
-    Requested as format=json, but the response shape is not documented, so the
-    tab format (first line success/error, optional header line) is understood
-    too.
-    """
-    text = text.strip()
+
+def api_error(status, body):
+    """Build an ApiError from a failed response, without dumping whole pages."""
     try:
-        obj = json.loads(text)
-    except ValueError:
-        obj = None
-    if isinstance(obj, dict):
-        if obj.get("result") == "success":
-            return obj.get("data", [])
-        detail = str(obj.get("data", obj))
-        if obj.get("reason"):
-            detail += f" ({obj['reason']})"
-        raise ApiError(detail, rate_limited="slow_down" in detail)
-    lines = text.splitlines()
-    if not lines:
-        raise ApiError("empty response")
-    if lines[0].split("\t")[0] != "success":
-        detail = text[:300]
-        raise ApiError(detail, rate_limited="slow_down" in detail)
-    if len(lines) > 1 and lines[1].startswith("account_id"):
-        header = lines[1].split("\t")
-        return [dict(zip(header, line.split("\t"))) for line in lines[2:] if line.strip()]
-    return lines[1:]
+        obj = json.loads(body)
+        detail = f"{obj['code']}: {obj.get('message', '')}"
+        if obj.get("requiredPermissions"):
+            detail += f" (the key needs {', '.join(obj['requiredPermissions'])})"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        detail = "unrecognised response body"
+    return ApiError(f"HTTP {status}, {_one_line(detail)}", rate_limited=status == 429)
 
 
 class DreamHostApi:
-    def __init__(self, base_url, key, timeout=20):
-        self.base_url = base_url
+    def __init__(self, base_url, key, timeout=20, task_timeout=45, poll_seconds=2.0):
+        self.base_url = base_url.rstrip("/")
         self.key = key
         self.timeout = timeout
+        self.task_timeout = task_timeout
+        self.poll_seconds = poll_seconds
+        self.zones = {}  # managed fqdn -> the zone it lives in
 
-    def call(self, cmd, **params):
-        query = {"key": self.key, "cmd": cmd, "format": "json", "unique_id": str(uuid.uuid4())}
-        query.update(params)
-        url = self.base_url + "?" + urllib.parse.urlencode(query)
+    def call(self, method, path, body=None):
+        headers = {"User-Agent": "dreamhost-ddns", "Accept": "application/json",
+                   "Authorization": f"Bearer {self.key}"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+            headers["Idempotency-Key"] = str(uuid.uuid4())
+        request = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         try:
-            text = fetch_text(url, self.timeout)
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                status, text = response.status, response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as error:
+            text = error.read().decode("utf-8", "replace")
             error.close()
-            raise ApiError(f"{cmd}: HTTP {error.code}") from None
+            failure = api_error(error.code, text)
+            raise ApiError(f"{method} {path}: {failure}", failure.rate_limited,
+                           error.code) from None
         except OSError as error:
-            raise ApiError(f"{cmd}: {error}") from None
-        return parse_response(text)
+            raise ApiError(f"{method} {path}: {error}") from None
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict):
+            raise ApiError(f"{method} {path}: HTTP {status} but not a JSON object -- has the API moved?")
+        return obj
 
-    def list_records(self):
-        rows = self.call("dns-list_records")
-        if not isinstance(rows, list):
-            raise ApiError(f"dns-list_records: unexpected data {str(rows)[:120]}")
-        return [dict(row) for row in rows if isinstance(row, dict)]
+    def zone_records(self, name):
+        """Return (zone, rows) for the DreamHost zone holding `name`.
+
+        Tries the shortest parent first: example.com, then sub.example.com.
+        """
+        labels = name.lower().rstrip(".").split(".")
+        for size in range(2, len(labels) + 1):
+            zone = ".".join(labels[-size:])
+            try:
+                obj = self.call("GET", f"/v1/dns/{urllib.parse.quote(zone)}")
+            except ApiError as error:
+                if error.status == 404:
+                    continue
+                raise
+            if not isinstance(obj.get("data"), list):
+                raise ApiError(f"GET /v1/dns/{zone}: no record list in the response")
+            return zone, obj["data"]
+        raise ApiError(f"no DNS zone on this DreamHost account holds {name}")
+
+    def list_records(self, names):
+        """Rows for the zones holding `names`, as {record, type, value, editable}."""
+        zones, rows = {}, []
+        for name in names:
+            known = next((z for z in zones if name.lower() == z or name.lower().endswith("." + z)), None)
+            if known is None:
+                known, data = self.zone_records(name)
+                zones[known] = data
+                for row in data:
+                    fqdn = known if row["name"] == "@" else f"{row['name']}.{known}"
+                    rows.append({"record": fqdn, "type": row["type"], "value": row["value"],
+                                 "editable": "0" if row.get("isProtected") else "1"})
+            self.zones[name.lower()] = known
+        return rows
+
+    def _target(self, record):
+        zone = self.zones[record.lower()]
+        relative = "@" if record.lower() == zone else record.lower()[: -len(zone) - 1]
+        return f"/v1/dns/{urllib.parse.quote(zone)}", relative
+
+    def _wait(self, accepted):
+        """Writes are asynchronous: wait for the task, so ordering guarantees hold."""
+        task_id = accepted.get("taskId")
+        if not task_id:
+            raise ApiError("the write was accepted without a task id; cannot confirm it")
+        task, deadline = accepted, time.monotonic() + self.task_timeout
+        while True:
+            status = task.get("status")
+            if status == "success":
+                return
+            if status in ("failure", "died", "killed", "canceled"):
+                raise ApiError(f"task {task_id} ended as {status}")
+            if time.monotonic() >= deadline:
+                raise ApiError(f"task {task_id} still {status} after {self.task_timeout}s")
+            time.sleep(self.poll_seconds)
+            task = self.call("GET", f"/v1/tasks/{urllib.parse.quote(str(task_id))}")
 
     def add(self, record, rtype, value):
-        self.call("dns-add_record", record=record, type=rtype, value=value)
+        path, relative = self._target(record)
+        fields = {"ip": value} if rtype == "A" else {"content": value}
+        self._wait(self.call("POST", path, {"records": [{"name": relative, "type": rtype, "fields": fields}]}))
 
     def remove(self, record, rtype, value):
-        self.call("dns-remove_record", record=record, type=rtype, value=value)
+        path, relative = self._target(record)
+        self._wait(self.call("DELETE", path, {"record": {"name": relative, "type": rtype, "value": value}}))
 
 
 # --------------------------------------------------------------------------
@@ -171,7 +227,7 @@ class DreamHostApi:
 # --------------------------------------------------------------------------
 def reconcile(api, names, ip, replace_cname, dry_run):
     """Bring every name to exactly one A record: ip. Returns (ok, changed, rate_limited)."""
-    existing = api.list_records()
+    existing = api.list_records(names)
     ok, changed, rate_limited = True, [], False
     for name in names:
         rows = [r for r in existing if str(r.get("record", "")).lower() == name.lower()]
